@@ -41,6 +41,28 @@
       ]
     },
     {
+      "name": "high_risk_queue",
+      "displayName": "High-Risk Review Queue",
+      "queryLines": [
+        "SELECT\n",
+        "  LocationId,\n",
+        "  BusinessDate,\n",
+        "  Id,\n",
+        "  total_payment_amount,\n",
+        "  discount_ratio,\n",
+        "  risk_score,\n",
+        "  risk_reasons\n",
+        "FROM\n",
+        "  workspace.gold.gold_suspect_check_details\n",
+        "WHERE\n",
+        "  risk_level = 'HIGH'\n",
+        "ORDER BY\n",
+        "  risk_score DESC,\n",
+        "  total_payment_amount DESC\n",
+        "LIMIT 100\n"
+      ]
+    },
+    {
       "name": "employee_flags_unpivoted",
       "displayName": "Employee Fraud Flags (Unpivoted)",
       "queryLines": [
@@ -51,7 +73,6 @@
         "    total_suspect_checks,\n",
         "    high_val_discount_flags,\n",
         "    low_val_discount_flags,\n",
-        "    irregular_hours_flags,\n",
         "    negative_price_flags,\n",
         "    suspicious_togo_flags\n",
         "  FROM\n",
@@ -71,13 +92,6 @@
         "  employee_name,\n",
         "  'Low Val Discount',\n",
         "  low_val_discount_flags\n",
-        "FROM\n",
-        "  top_emp\n",
-        "UNION ALL\n",
-        "SELECT\n",
-        "  employee_name,\n",
-        "  'Irregular Hours',\n",
-        "  irregular_hours_flags\n",
         "FROM\n",
         "  top_emp\n",
         "UNION ALL\n",
@@ -116,7 +130,6 @@
         "SELECT\n",
         "  hour_of_day,\n",
         "  SUM(suspect_check_count) AS suspect_check_count,\n",
-        "  SUM(off_hours_count) AS off_hours_count,\n",
         "  SUM(suspicious_togo_count) AS suspicious_togo_count,\n",
         "  AVG(avg_check_duration_minutes) AS avg_check_duration_minutes\n",
         "FROM\n",
@@ -141,20 +154,6 @@
       ]
     },
     {
-      "name": "off_hours_filtered",
-      "displayName": "Off-Hours Anomaly Trends (2-7 AM)",
-      "queryLines": [
-        "SELECT\n",
-        "  *\n",
-        "FROM\n",
-        "  workspace.gold.gold_hourly_anomaly_trends\n",
-        "WHERE\n",
-        "  hour_of_day BETWEEN 2 AND 7\n",
-        "ORDER BY\n",
-        "  off_hours_count DESC"
-      ]
-    },
-    {
       "name": "top10_location_hourly",
       "displayName": "Top 10 Locations Hourly Trends",
       "queryLines": [
@@ -174,7 +173,6 @@
         "  h.LocationId,\n",
         "  h.hour_of_day,\n",
         "  h.suspect_check_count,\n",
-        "  h.off_hours_count,\n",
         "  h.suspicious_togo_count,\n",
         "  h.avg_check_duration_minutes\n",
         "FROM\n",
@@ -197,6 +195,25 @@
         "ORDER BY\n",
         "  total_dollars_at_risk DESC\n",
         "LIMIT 10"
+      ]
+    },
+    {
+      "name": "top_anomaly_checks",
+      "displayName": "Top 20 Anomalous Checks (Isolation Forest)",
+      "queryLines": [
+        "SELECT\n",
+        "  LocationId,\n",
+        "  BusinessDate,\n",
+        "  Id,\n",
+        "  anomaly_score,\n",
+        "  anomaly_drivers\n",
+        "FROM\n",
+        "  workspace.gold.check_anomaly_scores\n",
+        "WHERE\n",
+        "  is_anomaly\n",
+        "ORDER BY\n",
+        "  anomaly_score DESC\n",
+        "LIMIT 20"
       ]
     }
   ],
@@ -479,6 +496,70 @@
             "width": 5,
             "height": 7
           }
+        },
+        {
+          "widget": {
+            "name": "bar_risk_distribution",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "suspect_details",
+                  "fields": [
+                    {
+                      "name": "risk_level",
+                      "expression": "`risk_level`"
+                    },
+                    {
+                      "name": "count(Id)",
+                      "expression": "COUNT(`Id`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "frame": {
+                "showTitle": true,
+                "title": "Suspect Checks by Risk Level"
+              },
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "risk_level",
+                  "displayName": "Risk Level",
+                  "scale": {
+                    "type": "categorical"
+                  }
+                },
+                "y": {
+                  "fieldName": "count(Id)",
+                  "displayName": "Suspect Checks",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                },
+                "color": {
+                  "fieldName": "risk_level",
+                  "displayName": "Risk Level",
+                  "scale": {
+                    "type": "categorical"
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 11,
+            "width": 12,
+            "height": 5
+          }
         }
       ],
       "pageType": "PAGE_TYPE_CANVAS",
@@ -654,10 +735,6 @@
                       "expression": "`low_val_discount_flags`"
                     },
                     {
-                      "name": "irregular_hours_flags",
-                      "expression": "`irregular_hours_flags`"
-                    },
-                    {
                       "name": "negative_price_flags",
                       "expression": "`negative_price_flags`"
                     },
@@ -704,9 +781,6 @@
                   },
                   {
                     "fieldName": "low_val_discount_flags"
-                  },
-                  {
-                    "fieldName": "irregular_hours_flags"
                   },
                   {
                     "fieldName": "negative_price_flags"
@@ -801,7 +875,7 @@
         },
         {
           "widget": {
-            "name": "bar_off_hours",
+            "name": "bar_avg_duration",
             "queries": [
               {
                 "name": "main_query",
@@ -813,8 +887,8 @@
                       "expression": "`hour_of_day`"
                     },
                     {
-                      "name": "sum(off_hours_count)",
-                      "expression": "SUM(`off_hours_count`)"
+                      "name": "avg(avg_check_duration_minutes)",
+                      "expression": "AVG(`avg_check_duration_minutes`)"
                     }
                   ],
                   "disaggregated": false
@@ -824,7 +898,7 @@
             "spec": {
               "frame": {
                 "showTitle": true,
-                "title": "Off-Hours Count by Hour of Day"
+                "title": "Avg Check Duration by Hour of Day"
               },
               "version": 3,
               "widgetType": "bar",
@@ -837,8 +911,8 @@
                   }
                 },
                 "y": {
-                  "fieldName": "sum(off_hours_count)",
-                  "displayName": "off_hours_count",
+                  "fieldName": "avg(avg_check_duration_minutes)",
+                  "displayName": "avg_check_duration_minutes",
                   "scale": {
                     "type": "quantitative"
                   }
@@ -923,39 +997,51 @@
             "width": 12,
             "height": 6
           }
-        },
+        }
+      ],
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layoutVersion": "GRID_V1"
+    },
+    {
+      "name": "high_risk_review_queue",
+      "displayName": "High-Risk Review Queue",
+      "layout": [
         {
           "widget": {
-            "name": "table_off_hours",
+            "name": "table_high_risk_queue",
             "queries": [
               {
                 "name": "main_query",
                 "query": {
-                  "datasetName": "off_hours_filtered",
+                  "datasetName": "high_risk_queue",
                   "fields": [
                     {
                       "name": "LocationId",
                       "expression": "`LocationId`"
                     },
                     {
-                      "name": "hour_of_day",
-                      "expression": "`hour_of_day`"
+                      "name": "BusinessDate",
+                      "expression": "`BusinessDate`"
                     },
                     {
-                      "name": "suspect_check_count",
-                      "expression": "`suspect_check_count`"
+                      "name": "Id",
+                      "expression": "`Id`"
                     },
                     {
-                      "name": "off_hours_count",
-                      "expression": "`off_hours_count`"
+                      "name": "total_payment_amount",
+                      "expression": "`total_payment_amount`"
                     },
                     {
-                      "name": "suspicious_togo_count",
-                      "expression": "`suspicious_togo_count`"
+                      "name": "discount_ratio",
+                      "expression": "`discount_ratio`"
                     },
                     {
-                      "name": "avg_check_duration_minutes",
-                      "expression": "`avg_check_duration_minutes`"
+                      "name": "risk_score",
+                      "expression": "`risk_score`"
+                    },
+                    {
+                      "name": "risk_reasons",
+                      "expression": "`risk_reasons`"
                     }
                   ],
                   "disaggregated": true
@@ -965,7 +1051,7 @@
             "spec": {
               "frame": {
                 "showTitle": true,
-                "title": "Off-Hours Detail (2–7 AM) — Ordered by Off-Hours Count"
+                "title": "Top 100 HIGH-Risk Checks — Review First"
               },
               "version": 2,
               "widgetType": "table",
@@ -975,19 +1061,94 @@
                     "fieldName": "LocationId"
                   },
                   {
-                    "fieldName": "hour_of_day"
+                    "fieldName": "BusinessDate"
                   },
                   {
-                    "fieldName": "suspect_check_count"
+                    "fieldName": "Id"
                   },
                   {
-                    "fieldName": "off_hours_count"
+                    "fieldName": "total_payment_amount"
                   },
                   {
-                    "fieldName": "suspicious_togo_count"
+                    "fieldName": "discount_ratio"
                   },
                   {
-                    "fieldName": "avg_check_duration_minutes"
+                    "fieldName": "risk_score"
+                  },
+                  {
+                    "fieldName": "risk_reasons"
+                  }
+                ]
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 12,
+            "height": 12
+          }
+        },
+        {
+          "widget": {
+            "name": "table_top_anomaly_checks",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "top_anomaly_checks",
+                  "fields": [
+                    {
+                      "name": "LocationId",
+                      "expression": "`LocationId`"
+                    },
+                    {
+                      "name": "BusinessDate",
+                      "expression": "`BusinessDate`"
+                    },
+                    {
+                      "name": "Id",
+                      "expression": "`Id`"
+                    },
+                    {
+                      "name": "anomaly_score",
+                      "expression": "`anomaly_score`"
+                    },
+                    {
+                      "name": "anomaly_drivers",
+                      "expression": "`anomaly_drivers`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "frame": {
+                "showTitle": true,
+                "title": "Top 20 Anomalous Checks — Isolation Forest (ML)"
+              },
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "LocationId"
+                  },
+                  {
+                    "fieldName": "BusinessDate"
+                  },
+                  {
+                    "fieldName": "Id"
+                  },
+                  {
+                    "fieldName": "anomaly_score"
+                  },
+                  {
+                    "fieldName": "anomaly_drivers"
                   }
                 ]
               },
@@ -1000,7 +1161,7 @@
             "x": 0,
             "y": 12,
             "width": 12,
-            "height": 5
+            "height": 8
           }
         }
       ],

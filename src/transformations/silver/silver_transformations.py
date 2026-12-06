@@ -13,22 +13,34 @@
 #       - `checks` — deduplication on the composite key plus the top-5 %
 #         discount-employee percentile aggregation (hypothesis f)
 #       - `employee_discount_summary` — explode + GROUP BY aggregation
-#       - `suspect_fraud_checks` — filter over the `checks` materialized
-#         view (an MV cannot be read with `readStream`)
+#       - `suspect_fraud_checks` — flagged checks classified by the risk
+#         decision tree imported from risk_decision_tree.py (the module
+#         only produces the risk_* columns)
 #   * Streaming tables (incremental `spark.readStream.table`) — row-wise
 #     cleaning only: `quarantine_bad_data` plus the 9 pass-through tables
 #   * `silver_checks_base` — pipeline-private temporary view holding the
 #     shared checks chain: dedup -> type casts -> trim -> 12 derived
-#     columns -> fraud flags (a-e) -> column cleanup.
+#     columns -> fraud flags (a-d) -> column cleanup.
 #
 # Data quality (legacy .filter() checks -> declarative expectations)
 #   * `valid_primary_keys` on `workspace.silver.checks` (expect_or_drop) —
 #     replaces the legacy NULL-PK filter (cell 1b) and the
 #     checks_pk_not_null Delta constraint; offending rows are also captured
 #     in `workspace.silver.quarantine_bad_data` by that table's own filter.
+#   * `valid_business_date` on `workspace.silver.checks` (expect_or_drop) —
+#     BusinessDate must fall inside the contest window 2026-04-01..
+#     2026-12-31; out-of-window rows are also captured in quarantine (added
+#     2026-12-06 with the DQ layer).
+#   * `valid_risk_classification` on `workspace.silver.suspect_fraud_checks`
+#     (expect, non-blocking) — decision-tree contract: risk_level IN
+#     (LOW, MEDIUM, HIGH) and risk_score >= 1; a violation means a tree
+#     bug, so suspect rows are never dropped.
+#   * `valid_discount_summary` on `workspace.silver.employee_discount_summary`
+#     (expect, non-blocking) — guards the 95th-percentile aggregation that
+#     feeds hypothesis (f): non-null EmployeeId, non-negative totals.
 #   * `is_quarantine_record` on `quarantine_bad_data` (expect, non-blocking)
-#     — warns in metrics if a row without a NULL primary key ever reaches
-#     the quarantine table.
+#     — warns in metrics if a row that is neither NULL-keyed nor
+#     out-of-window ever reaches the quarantine table.
 #
 # Data-dependent cleaning
 #   The legacy helpers `drop_all_null_columns` / `fill_numeric_nulls`
@@ -53,6 +65,16 @@ from pyspark.sql.functions import (
     sum as _sum, count as _count, percentile_approx, collect_set,
 )
 from pyspark.sql.types import StringType
+
+# The risk decision tree lives in src/models/risk_decision_tree.py (moved
+# from this folder on 2026-12-06, next to the isolation forest); the module
+# only produces the risk_* columns that suspect_fraud_checks below attaches
+# to each suspect check. A different folder means the path must be appended
+# explicitly (per Databricks docs on importing workspace modules in
+# pipelines).
+import sys
+sys.path.append("/Workspace/Users/a01783104@tec.mx/databricks-data-pipeline/src/models")
+import risk_decision_tree as risk_tree
 
 # ---------------------------------------------------------------------------
 # Configuration (from the legacy notebook)
@@ -82,15 +104,9 @@ TYPE_CAST_RULES = {
     },
 }
 
-# Fraud flag columns in table column order (hypotheses a-f).
-FRAUD_FLAG_COLS = [
-    "is_fraud_high_value_excess_discount",
-    "is_fraud_low_value_excess_discount",
-    "is_fraud_suspicious_in_store",
-    "is_fraud_negative_values",
-    "is_fraud_irregular_hours",
-    "is_fraud_top_discount_employee",
-]
+# The fraud-hypothesis registry (flag order, critical/routine severity, the
+# 2026-12-05 irregular-hours drop rationale) lives in risk_decision_tree.py,
+# which classifies the suspects in suspect_fraud_checks below.
 
 # Columns that are 100 % NULL in the current bronze data (profiled 2026-11-18)
 # — the static equivalent of the legacy drop_all_null_columns() helper.
@@ -151,7 +167,7 @@ def clean_bronze_table(df, table_name):
     name="silver_checks_base",
     comment=(
         "Deduplicated, typed checks with 12 derived aggregate columns and fraud "
-        "flags (a-e); shared base of workspace.silver.checks."
+        "flags (a-d); shared base of workspace.silver.checks."
     ),
 )
 def silver_checks_base():
@@ -184,7 +200,7 @@ def silver_checks_base():
         # Check duration in minutes (CloseTime − OpenTime)
         .withColumn("check_duration_minutes",
             (col("CloseTime").cast("long") - col("OpenTime").cast("long")) / 60.0)
-        # Hour-of-day the check was opened (for irregular-hours detection)
+        # Hour-of-day the check was opened (feature for gold hourly trends)
         .withColumn("open_hour", hour(col("OpenTime")))
         # Any item has a SIGNIFICANTLY negative SoldPrice (< −$20) — half the
         # ~$40 average check, unlikely to be routine comps/voids.
@@ -204,13 +220,13 @@ def silver_checks_base():
         ).otherwise(lit(0.0)),
     )
 
-    # Fraud flags a-e (legacy section 1g):
+    # Fraud flags a-d (legacy section 1g; hypothesis e — irregular hours
+    # 2-7 AM — dropped 2026-12-05, see risk_decision_tree.py):
     #   (a) payment > $100 AND discount ratio > 25 %
     #   (b) payment < $20 AND discount ratio > 50 %
     #   (c) in-store (RevenueCenterId = 1), duration < 10 min, traffic > 3,
     #       and (voids OR discounts)
     #   (d) any Gratuity < −$20, or ServiceCharge < 0, or any SoldPrice < −$20
-    #   (e) opened between 2:00 AM and 7:00 AM
     df = (df
         .withColumn("is_fraud_high_value_excess_discount",
             (col("total_payment_amount") > 100.0) & (col("discount_ratio") > 0.25))
@@ -225,8 +241,6 @@ def silver_checks_base():
             col("has_negative_gratuity") |
             (col("ServiceCharge") < 0) |
             col("has_negative_item_price"))
-        .withColumn("is_fraud_irregular_hours",
-            (col("open_hour") >= 2) & (col("open_hour") < 7))
     )
 
     # Column cleanup (legacy section 1h): drop all-null LoyaltyId; nothing to fill
@@ -245,6 +259,10 @@ def silver_checks_base():
         "Per-employee total discount amount and discount count, exploded from "
         "the raw bronze checks Discounts array."
     ),
+)
+@dp.expect(
+    "valid_discount_summary",
+    "EmployeeId IS NOT NULL AND total_discount_amount >= 0",
 )
 def employee_discount_summary():
     checks_bronze = spark.read.table(f"{BRONZE_SCHEMA}.checks")
@@ -265,12 +283,16 @@ def employee_discount_summary():
     name=f"{SILVER_SCHEMA}.checks",
     comment=(
         "Cleaned, deduplicated, typed and fraud-flagged checks fact table "
-        "(hypotheses a-f) deduplicated on (LocationId, BusinessDate, Id)."
+        "(hypotheses a-d, f) deduplicated on (LocationId, BusinessDate, Id)."
     ),
 )
 @dp.expect_or_drop(
     "valid_primary_keys",
     "LocationId IS NOT NULL AND BusinessDate IS NOT NULL AND Id IS NOT NULL",
+)
+@dp.expect_or_drop(
+    "valid_business_date",
+    "BusinessDate >= DATE '2026-04-01' AND BusinessDate <= DATE '2026-12-31'",
 )
 def checks():
     base = spark.read.table("silver_checks_base")
@@ -298,16 +320,34 @@ def checks():
 
 
 # ---------------------------------------------------------------------------
-# suspect_fraud_checks — checks where at least one flag (a-f) is true
+# suspect_fraud_checks — flagged checks + the risk decision tree
 # ---------------------------------------------------------------------------
+# The suspect filter and this dataset live HERE; the risk-classification
+# logic (tier rules, severity, escalators, thresholds) is imported from
+# risk_decision_tree.py so the tree reads as a standalone module. All the
+# module gives back are the risk_* columns appended to each suspect check.
 @dp.materialized_view(
     name=f"{SILVER_SCHEMA}.suspect_fraud_checks",
-    comment="Only the Silver checks where at least one fraud flag (a-f) is true.",
+    comment=(
+        "Checks where at least one fraud hypothesis (a-d, f) is true, "
+        "classified by the rule-based risk decision tree from "
+        "risk_decision_tree.py: risk_level (LOW/MEDIUM/HIGH), risk_score "
+        "and risk_reasons."
+    ),
+)
+@dp.expect(
+    "valid_risk_classification",
+    "risk_level IN ('LOW', 'MEDIUM', 'HIGH') AND risk_score >= 1",
 )
 def suspect_fraud_checks():
     checks = spark.read.table(f"{SILVER_SCHEMA}.checks")
-    fraud_condition = " OR ".join(f"{c} = true" for c in FRAUD_FLAG_COLS)
-    return checks.where(fraud_condition)
+    emp_discount_summary = spark.read.table(f"{SILVER_SCHEMA}.employee_discount_summary")
+
+    # Keep only the checks flagged by at least one hypothesis, then run
+    # them through the decision tree (adds the risk_* columns).
+    suspects = checks.where(
+        " OR ".join(f"{flag} = true" for flag in risk_tree.ALL_HYPOTHESES))
+    return risk_tree.add_risk_columns(suspects, checks, emp_discount_summary)
 
 
 # ---------------------------------------------------------------------------
@@ -317,13 +357,16 @@ def suspect_fraud_checks():
     name=f"{SILVER_SCHEMA}.quarantine_bad_data",
     comment=(
         "Raw bronze checks records with a NULL primary key (LocationId / "
-        "BusinessDate / Id) — structurally invalid rows excluded from "
-        "workspace.silver.checks."
+        "BusinessDate / Id) or a BusinessDate outside the contest window "
+        "(2026-04-01..2026-12-31) — structurally invalid rows excluded "
+        "from workspace.silver.checks."
     ),
 )
 @dp.expect(
     "is_quarantine_record",
-    "LocationId IS NULL OR BusinessDate IS NULL OR Id IS NULL",
+    "LocationId IS NULL OR BusinessDate IS NULL OR Id IS NULL "
+    "OR CAST(BusinessDate AS DATE) NOT BETWEEN DATE '2026-04-01' "
+    "AND DATE '2026-12-31'",
 )
 def quarantine_bad_data():
     checks_bronze = spark.readStream.table(f"{BRONZE_SCHEMA}.checks")
@@ -331,6 +374,11 @@ def quarantine_bad_data():
         col("LocationId").isNull()
         | col("BusinessDate").isNull()
         | col("Id").isNull()
+        # Out-of-window dates (added 2026-12-06): rows the new
+        # `valid_business_date` expectation drops from silver.checks are
+        # captured here for inspection.
+        | ~col("BusinessDate").cast("date").between(
+            lit("2026-04-01").cast("date"), lit("2026-12-31").cast("date"))
     )
 
 
