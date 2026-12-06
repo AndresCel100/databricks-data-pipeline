@@ -13,6 +13,7 @@
 #   3. `gold_hourly_anomaly_trends`          — hourly anomaly patterns
 #   4. `gold_suspect_check_details`          — receipt-level audit dataset
 #   5. `dq_check_results`                    — cross-layer DQ invariant checks
+#   6. `gold_hybrid_watchlist`               — combined rules + model watchlist
 #
 # The pipeline's default schema is `workspace.bronze`, so every Gold dataset
 # is named with its full three-part Unity Catalog identifier
@@ -21,7 +22,7 @@
 
 from pyspark import pipelines as dp
 from pyspark.sql.functions import (
-    col, lit, when, count as _count, sum as _sum, avg as _avg, explode,
+    coalesce, col, lit, when, count as _count, sum as _sum, avg as _avg, explode,
     max as _max,
 )
 
@@ -228,6 +229,7 @@ def dq_check_results():
     location_summary = spark.read.table(f"{GOLD_SCHEMA}.gold_location_loss_prevention_summary")
     suspect_details = spark.read.table(f"{GOLD_SCHEMA}.gold_suspect_check_details")
     anomaly_scores = spark.read.table(f"{GOLD_SCHEMA}.check_anomaly_scores")
+    hybrid_watchlist = spark.read.table(f"{GOLD_SCHEMA}.gold_hybrid_watchlist")
 
     # Wrap a one-row DataFrame (observed / expected / passed) into the
     # common rule schema with name, layer, and description.
@@ -325,6 +327,22 @@ def dq_check_results():
         )
     )
 
+    # 10. hybrid watchlist must hold exactly the union of both fraud signals
+    #     (every rule suspect and every flagged anomaly, counted once)
+    hybrid_parity = (
+        hybrid_watchlist.agg(_count("*").alias("observed"))
+        .crossJoin(
+            suspects.select("LocationId", "BusinessDate", "Id")
+            .unionByName(
+                anomaly_scores.where(col("is_anomaly"))
+                .select("LocationId", "BusinessDate", "Id")
+            )
+            .distinct()
+            .agg(_count("*").alias("expected"))
+        )
+        .withColumn("passed", col("observed") == col("expected"))
+    )
+
     return (
         rule(
             "dq_bronze_silver_row_parity",
@@ -380,4 +398,91 @@ def dq_check_results():
             "latest BusinessDate must reach the end of the contest window (2026-08-20)",
             freshness,
         ))
+        .unionByName(rule(
+            "dq_hybrid_watchlist_parity",
+            "silver->gold/ml",
+            "gold_hybrid_watchlist must hold exactly the union of rule suspects and flagged anomalies (115,557)",
+            hybrid_parity,
+        ))
+    )
+
+
+# ---------------------------------------------------------------------------
+# Table 6: gold_hybrid_watchlist — combined rules + model watchlist
+# ---------------------------------------------------------------------------
+# One row per check flagged by EITHER fraud signal: the five hypothesis
+# flags (silver suspect_fraud_checks) or the isolation forest
+# (check_anomaly_scores, is_anomaly). A full outer join on the check key
+# keeps the two signals independent — a check can enter from either side —
+# and signal_source labels the overlap: 'both' (strongest candidates),
+# 'rules' (hypothesis catch), 'model' (net-new catches the rules miss).
+@dp.materialized_view(
+    name=f"{GOLD_SCHEMA}.gold_hybrid_watchlist",
+    comment=(
+        "Combined fraud watchlist: one row per check flagged by the five "
+        "hypothesis flags (silver suspect_fraud_checks) OR the isolation "
+        "forest (check_anomaly_scores). signal_source labels each check "
+        "'rules', 'model', or 'both'. Includes the risk decision-tree "
+        "columns, discount/void/payment dollars, and the anomaly score and "
+        "drivers for investigation."
+    ),
+    cluster_by=["LocationId"],
+)
+def gold_hybrid_watchlist():
+    suspects = spark.read.table(f"{SILVER_SCHEMA}.suspect_fraud_checks")
+    anomalies = spark.read.table(f"{GOLD_SCHEMA}.check_anomaly_scores").where(
+        col("is_anomaly")
+    )
+
+    # Rule side: hypothesis flags + decision-tree risk + financial exposure.
+    suspects_proj = suspects.select(
+        "LocationId",
+        "BusinessDate",
+        "Id",
+        "is_fraud_high_value_excess_discount",
+        "is_fraud_low_value_excess_discount",
+        "is_fraud_negative_values",
+        "is_fraud_suspicious_in_store",
+        "is_fraud_top_discount_employee",
+        "risk_level",
+        "risk_score",
+        "risk_reasons",
+        "total_discount_amount",
+        "total_void_amount",
+        "total_payment_amount",
+        "check_duration_minutes",
+        "open_hour",
+        lit(True).alias("is_rule_suspect"),
+    )
+
+    # Model side: only checks the isolation forest flagged anomalous.
+    anomalies_proj = anomalies.select(
+        "LocationId",
+        "BusinessDate",
+        "Id",
+        "anomaly_score",
+        "anomaly_drivers",
+        lit(True).alias("is_model_anomaly"),
+    )
+
+    # Full outer join: union of both signals, keyed 1:1 on the check key.
+    joined = suspects_proj.join(
+        anomalies_proj,
+        on=["LocationId", "BusinessDate", "Id"],
+        how="full_outer",
+    )
+
+    is_rule = coalesce(col("is_rule_suspect"), lit(False))
+    is_model = coalesce(col("is_model_anomaly"), lit(False))
+
+    return (
+        joined
+        .withColumn("is_rule_suspect", is_rule)
+        .withColumn("is_model_anomaly", is_model)
+        .withColumn(
+            "signal_source",
+            when(is_rule & is_model, lit("both"))
+            .when(is_rule, lit("rules"))
+            .otherwise(lit("model")),
+        )
     )
